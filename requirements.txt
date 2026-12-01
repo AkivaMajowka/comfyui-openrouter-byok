@@ -1,0 +1,1 @@
+# No extra packages: aiohttp, numpy, pillow and torch already ship with ComfyUI.
