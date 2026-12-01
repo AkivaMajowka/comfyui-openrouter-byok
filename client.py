@@ -47,6 +47,27 @@ class OpenRouterError(Exception):
     pass
 
 
+def friendly_network_errors(what: str, timeout_hint: str = ""):
+    """Turn bare timeouts / connection errors (which have empty messages) into readable ones."""
+    import functools
+
+    def deco(fn):
+        @functools.wraps(fn)
+        async def wrapper(*args, **kwargs):
+            try:
+                return await fn(*args, **kwargs)
+            except OpenRouterError:
+                raise
+            except asyncio.TimeoutError as e:
+                raise OpenRouterError(f"{what} timed out: OpenRouter didn't respond in time. {timeout_hint}".strip()) from e
+            except aiohttp.ClientError as e:
+                detail = str(e) or e.__class__.__name__
+                raise OpenRouterError(f"{what} failed: couldn't reach OpenRouter ({detail}). "
+                                      "Check your internet connection and try again.") from e
+        return wrapper
+    return deco
+
+
 def base_url() -> str:
     return os.environ.get("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1").rstrip("/")
 
@@ -192,8 +213,30 @@ def build_request(model: str, prompt: str, *, duration: int | None = None,
     return body
 
 
+# Reference-image rules OpenRouter's model list doesn't expose, from the providers' docs.
+# Veo 3.1 (Google): at most 3 reference images, and reference-to-video only renders 8 s clips.
+REFERENCE_RULES = {
+    "google/veo-3.1": {"max": 3, "durations": [8]},
+    "google/veo-3.1-fast": {"max": 3, "durations": [8]},
+}
+
+
+def validate_references(body: dict) -> None:
+    refs = body.get("input_references") or []
+    rule = REFERENCE_RULES.get(body.get("model"))
+    if not refs or not rule:
+        return
+    if len(refs) > rule["max"]:
+        raise OpenRouterError(f"{body['model']} accepts at most {rule['max']} reference images; got {len(refs)}. "
+                              "Disconnect some, or use a model like alibaba/wan-3.0 or bytedance/seedance-2.5.")
+    if rule.get("durations") and body.get("duration") not in rule["durations"]:
+        raise OpenRouterError(f"{body['model']} only makes {rule['durations']}-second videos when using reference "
+                              f"images; set duration to {rule['durations'][0]}.")
+
+
 def validate_request(body: dict, meta: dict | None) -> None:
     """Catch settings the model doesn't support before any credits are spent."""
+    validate_references(body)
     if not meta:
         return  # unknown model metadata: let the API decide
     name = meta.get("name") or body["model"]
@@ -215,7 +258,8 @@ def validate_request(body: dict, meta: dict | None) -> None:
         raise OpenRouterError(f"{name} can't generate audio; turn generate_audio off.")
 
 
-async def submit(body: dict, timeout: float = 120) -> str:
+@friendly_network_errors("Submitting the video job", "The job may still have been created (and billed); check https://openrouter.ai/activity before running again.")
+async def submit(body: dict, timeout: float = 300) -> str:
     async with _session(timeout) as s:
         async with s.post(f"{base_url()}/videos", json=body, headers=_headers()) as resp:
             if resp.status >= 300:
@@ -227,6 +271,7 @@ async def submit(body: dict, timeout: float = 120) -> str:
     return job_id
 
 
+@friendly_network_errors("Checking the video job status")
 async def wait_for_job(job_id: str, *, max_wait: float, poll_interval: float | None = None,
                        on_progress: Callable[[dict], None] | None = None,
                        check_cancel: Callable[[], None] | None = None,
@@ -264,6 +309,7 @@ async def wait_for_job(job_id: str, *, max_wait: float, poll_interval: float | N
                 waited += step
 
 
+@friendly_network_errors("Downloading the video", "The video is still on OpenRouter; run again with the same inputs only after checking https://openrouter.ai/activity.")
 async def download(job_id: str, dest_path: str, timeout: float = 600) -> int:
     """Stream the first output to dest_path atomically. Returns the byte count."""
     tmp = dest_path + ".part"
@@ -394,6 +440,7 @@ def validate_image_request(body: dict, meta: dict | None) -> None:
         check_range("input_references", refs, "reference images")
 
 
+@friendly_network_errors("Generating the image")
 async def generate_images(body: dict, timeout: float = 300) -> tuple[list[tuple[bytes, str]], dict]:
     """Return ([(image_bytes, media_type), ...], usage)."""
     import base64
@@ -548,6 +595,7 @@ def parse_pcm_format(content_type: str, default_rate: int = 24000) -> tuple[int,
     return rate, channels
 
 
+@friendly_network_errors("Generating the voice")
 async def synthesize(body: dict, timeout: float = 300) -> tuple[bytes, str]:
     """Return (audio_bytes, content_type)."""
     async with _session(timeout) as s:

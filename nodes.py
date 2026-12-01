@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import json
 import io as _io
 import logging
 import mimetypes
@@ -33,7 +34,8 @@ ASPECT_RATIOS = ["auto", "16:9", "9:16", "1:1", "4:3", "3:4", "21:9"]
 IMAGE_ASPECT_RATIOS = ["auto", "1:1", "4:3", "3:4", "5:4", "4:5", "3:2", "2:3", "16:9", "9:16", "21:9", "2:1", "1:2"]
 IMAGE_RESOLUTIONS = ["auto", "1K", "1.5K", "2K", "4K"]
 MAX_INLINE_IMAGE_BYTES = 8 * 1024 * 1024
-MAX_REFERENCES = 4
+REFERENCE_SLOTS = 9  # separate reference inputs on the video node (each may be a batch)
+MAX_REFERENCES = 16  # sanity cap on images per request; providers enforce their own limits
 
 
 async def load_models() -> None:
@@ -62,8 +64,9 @@ def image_model_options() -> list[str]:
     return _options(IMAGE_MODELS, client.FALLBACK_IMAGE_MODELS, client.DEFAULT_IMAGE_MODEL)
 
 
-def image_to_data_url(image, index: int = 0) -> str:
-    """One image of a ComfyUI IMAGE batch ([B,H,W,C] floats 0..1) -> data URL (re-encoded)."""
+def image_to_data_url(image, index: int = 0, jpeg: bool = False) -> str:
+    """One image of a ComfyUI IMAGE batch ([B,H,W,C] floats 0..1) -> data URL (re-encoded).
+    jpeg=True sends a high-quality JPEG (several times smaller; fine for references)."""
     arr = image[index].detach().cpu().numpy() if hasattr(image, "detach") else np.asarray(image)[index]
     arr = (np.clip(arr, 0.0, 1.0) * 255.0).round().astype(np.uint8)
     if arr.ndim == 3 and arr.shape[-1] == 4:
@@ -72,6 +75,9 @@ def image_to_data_url(image, index: int = 0) -> str:
         arr = arr[..., 0]
     img = Image.fromarray(arr).convert("RGB")
     buf = _io.BytesIO()
+    if jpeg:
+        img.save(buf, format="JPEG", quality=92)
+        return f"data:image/jpeg;base64,{base64.b64encode(buf.getvalue()).decode('ascii')}"
     img.save(buf, format="PNG")
     mime = "image/png"
     if buf.tell() > MAX_INLINE_IMAGE_BYTES:
@@ -79,6 +85,23 @@ def image_to_data_url(image, index: int = 0) -> str:
         img.save(buf, format="JPEG", quality=92)
         mime = "image/jpeg"
     return f"data:{mime};base64,{base64.b64encode(buf.getvalue()).decode('ascii')}"
+
+
+def reference_image_list(slots) -> list:
+    """Autogrow slots {'image_1': IMAGE, 'image_2': IMAGE, ...} -> single images in slot order
+    (batches are split into their images)."""
+    if not slots:
+        return []
+    def slot_number(name):
+        digits = "".join(ch for ch in str(name) if ch.isdigit())
+        return int(digits) if digits else 0
+    images = []
+    for name in sorted(slots, key=slot_number):
+        tensor = slots[name]
+        if tensor is None:
+            continue
+        images += [tensor[i:i + 1] for i in range(int(tensor.shape[0]))]
+    return images
 
 
 def batch_to_data_urls(image, limit: int) -> list[str]:
@@ -137,17 +160,25 @@ class OpenRouterVideo(io.ComfyNode):
                              tooltip="Stop waiting after this long. The job may still finish on OpenRouter."),
                 io.Image.Input("first_frame", optional=True, tooltip="Optional start frame (image-to-video)."),
                 io.Image.Input("last_frame", optional=True, tooltip="Optional end frame."),
-                io.Image.Input("reference_image", optional=True,
-                               tooltip="Optional reference(s) for the people and setting. Unlike first_frame, "
-                                       "the video doesn't have to start on it. Each image in the batch is "
-                                       "sent (max 4). Support varies by model."),
+                io.Autogrow.Input(
+                    "reference_images",
+                    template=io.Autogrow.TemplateNames(
+                        io.Image.Input("image"),
+                        names=[f"image_{i}" for i in range(1, REFERENCE_SLOTS + 1)],
+                        min=0,
+                    ),
+                    tooltip="Optional reference images for people, products, style or setting. Connect one and "
+                            "another slot appears (up to 9; a batch counts as several). Unlike first_frame, the "
+                            "video doesn't have to start on them. How many a model accepts varies by provider.",
+                ),
                 io.String.Input("first_frame_file", optional=True, force_input=True,
                                 tooltip="Start frame as an exact file (e.g. the 'files' output of OpenRouter "
                                         "Image). Sent byte-for-byte, which Seedance needs for Seedream faces."),
                 io.String.Input("last_frame_file", optional=True, force_input=True,
                                 tooltip="End frame as an exact file."),
                 io.String.Input("reference_files", optional=True, force_input=True,
-                                tooltip="Reference image files, one path per line, sent byte-for-byte (max 4)."),
+                                tooltip="Reference image files, one path per line, sent byte-for-byte. Added after "
+                                        "the reference_images."),
             ],
             outputs=[
                 io.Video.Output(display_name="video"),
@@ -157,13 +188,14 @@ class OpenRouterVideo(io.ComfyNode):
 
     @classmethod
     async def execute(cls, model, prompt, duration, resolution, aspect_ratio, generate_audio, seed,
-                      max_wait_minutes=15, first_frame=None, last_frame=None, reference_image=None,
+                      max_wait_minutes=15, first_frame=None, last_frame=None, reference_images=None,
                       first_frame_file=None, last_frame_file=None, reference_files=None) -> io.NodeOutput:
-        refs = [client.file_to_data_url(p) for p in client.split_files(reference_files)]
-        if reference_image is not None:
-            refs += batch_to_data_urls(reference_image, MAX_REFERENCES)
-        if len(refs) > MAX_REFERENCES:
-            raise client.OpenRouterError(f"At most {MAX_REFERENCES} reference images; got {len(refs)}.")
+        images = reference_image_list(reference_images)
+        files = client.split_files(reference_files)
+        if len(images) + len(files) > MAX_REFERENCES:
+            raise client.OpenRouterError(
+                f"Too many reference images ({len(images) + len(files)}); the limit here is {MAX_REFERENCES}.")
+        refs = [image_to_data_url(img, jpeg=True) for img in images] + [client.file_to_data_url(p) for p in files]
         body = client.build_request(
             model, prompt, duration=duration, resolution=resolution, aspect_ratio=aspect_ratio,
             generate_audio=generate_audio, seed=seed,
@@ -174,6 +206,9 @@ class OpenRouterVideo(io.ComfyNode):
         client.validate_request(body, MODELS.get(model))
         client.api_key()  # fail before submitting if no key is configured
 
+        upload_mb = len(json.dumps(body)) / 1e6
+        log.info("[openrouter-video] submitting %s (%d reference image(s), %.1f MB upload)",
+                 model, len(body.get("input_references") or []), upload_mb)
         job_id = await client.submit(body)
         log.info("[openrouter-video] submitted %s with %s", job_id, model)
         pbar = comfy.utils.ProgressBar(100)

@@ -187,6 +187,9 @@ class Fake(BaseHTTPRequestHandler):
                      "media_type": "image/png"} for i in range(n)]
             return self._send(200, {"created": 1, "data": data, "usage": {"cost": 0.04}})
         if self.path == "/videos":
+            if body["prompt"].startswith("sloooow"):
+                import time as _t
+                _t.sleep(1.0)
             job_id = "gen-vid-" + body["prompt"].split()[0]
             return self._send(202, {"id": job_id, "status": "pending"})
         return self._send(404, {"error": {"message": "nope"}})
@@ -328,14 +331,80 @@ class NodeTests(unittest.TestCase):
         import torch
         Fake.jobs["gen-vid-ref"] = ["completed"]
         Fake.content["gen-vid-ref"] = ("video/mp4", FAKE_MP4)
-        self.run_node(prompt="ref walk", model="google/veo-3.1", resolution="720p", duration=4,
-                      aspect_ratio="16:9", reference_image=torch.rand((6, 8, 8, 3)))
+        self.run_node(prompt="ref walk", model="bytedance/seedance-2.5-flash", resolution="720p", duration=4,
+                      aspect_ratio="16:9", reference_images={"image_1": torch.rand((6, 8, 8, 3))})
         body = self.submitted()[0]
         self.assertNotIn("frame_images", body)
-        self.assertEqual(len(body["input_references"]), 4)  # capped
-        self.assertTrue(all(r["type"] == "image_url" and r["image_url"]["url"].startswith("data:image/png;base64,")
-                            for r in body["input_references"]))
-        self.assertIn("reference_image", self.node_cls.INPUT_TYPES()["optional"])
+        self.assertEqual(len(body["input_references"]), 6)  # a batch counts as several, no 4-image cap
+        self.assertTrue(all(r["type"] == "image_url" and r["image_url"]["url"].startswith("data:image/jpeg;base64,")
+                            for r in body["input_references"]))  # references go as compact JPEG
+
+    def test_veo_reference_rules_checked_before_submit(self):
+        import torch
+        four = {"image_1": torch.rand((4, 8, 8, 3))}
+        with self.assertRaisesRegex(self.client.OpenRouterError, "at most 3 reference images; got 4"):
+            self.run_node(prompt="veo many", model="google/veo-3.1", resolution="720p", duration=8,
+                          reference_images=four)
+        with self.assertRaisesRegex(self.client.OpenRouterError, "set duration to 8"):
+            self.run_node(prompt="veo short", model="google/veo-3.1", resolution="720p", duration=4,
+                          reference_images={"image_1": torch.rand((2, 8, 8, 3))})
+        self.assertEqual(self.submitted(), [])
+        # within the rules it goes through
+        Fake.jobs["gen-vid-veo"] = ["completed"]
+        Fake.content["gen-vid-veo"] = ("video/mp4", FAKE_MP4)
+        self.run_node(prompt="veo ok", model="google/veo-3.1", resolution="720p", duration=8,
+                      reference_images={"image_1": torch.rand((3, 8, 8, 3))})
+        self.assertEqual(len(self.submitted()[0]["input_references"]), 3)
+
+    def test_submit_timeout_is_readable(self):
+        body = self.client.build_request("m/v", "sloooow submit")
+        with self.assertRaisesRegex(self.client.OpenRouterError, r"timed out.*openrouter.ai/activity"):
+            asyncio.run(self.client.submit(body, timeout=0.3))
+
+    def test_unreachable_openrouter_is_readable(self):
+        old = os.environ["OPENROUTER_BASE_URL"]
+        os.environ["OPENROUTER_BASE_URL"] = "http://127.0.0.1:1"
+        try:
+            with self.assertRaisesRegex(self.client.OpenRouterError, "couldn't reach OpenRouter"):
+                asyncio.run(self.client.submit(self.client.build_request("m/v", "hello")))
+            with self.assertRaisesRegex(self.client.OpenRouterError, "Generating the voice failed"):
+                asyncio.run(self.client.synthesize({"model": "x", "input": "hi", "response_format": "mp3"}))
+        finally:
+            os.environ["OPENROUTER_BASE_URL"] = old
+
+    def test_multiple_reference_slots_in_order(self):
+        import torch
+        from PIL import Image
+        Fake.jobs["gen-vid-slots"] = ["completed"]
+        Fake.content["gen-vid-slots"] = ("video/mp4", FAKE_MP4)
+        red, green = torch.zeros((1, 10, 20, 3)), torch.zeros((2, 30, 15, 3))
+        red[..., 0] = 1.0
+        green[..., 1] = 1.0
+        blue = torch.zeros((1, 5, 5, 3)); blue[..., 2] = 1.0
+        # slots arrive unordered and with a gap (image_2 disconnected); sizes all differ
+        self.run_node(prompt="slots go", model="bytedance/seedance-2.5-flash", resolution="720p", duration=4,
+                      reference_images={"image_10": None, "image_3": blue, "image_1": red, "image_2": None,
+                                        "image_4": green})
+        refs = self.submitted()[0]["input_references"]
+        colors, sizes = [], []
+        for r in refs:
+            img = Image.open(io.BytesIO(base64.b64decode(r["image_url"]["url"].split(",", 1)[1])))
+            colors.append(img.getpixel((0, 0))); sizes.append(img.size)
+        expected = [(255, 0, 0), (0, 0, 255), (0, 255, 0), (0, 255, 0)]
+        for got, want in zip(colors, expected):  # JPEG: allow small rounding
+            self.assertTrue(all(abs(g - w) <= 8 for g, w in zip(got, want)), (got, want))
+        self.assertEqual(sizes, [(20, 10), (5, 5), (15, 30), (15, 30)])
+
+    def test_reference_images_input_is_growing_slots(self):
+        types = self.node_cls.INPUT_TYPES()
+        spec = types["required"]["reference_images"]  # container is listed as required; min=0 keeps slots optional
+        self.assertEqual(spec[0], "COMFY_AUTOGROW_V3")
+        names = spec[1]["template"]["names"]
+        self.assertEqual(names[0], "image_1")
+        self.assertEqual(len(names), 9)
+        self.assertEqual(spec[1]["template"]["min"], 0)
+        self.assertNotIn("reference_image", types["optional"])
+        self.assertNotIn("reference_image", types["required"])
 
     def test_failed_job_raises_with_reason(self):
         Fake.jobs["gen-vid-bad"] = ["pending", "failed"]
@@ -488,13 +557,16 @@ class NodeTests(unittest.TestCase):
         Fake.content["gen-vid-refs"] = ("video/mp4", FAKE_MP4)
         _, f1 = self.run_image(prompt="a").result
         _, f2 = self.run_image(prompt="b").result
-        self.run_node(prompt="refs files", model="google/veo-3.1", resolution="720p", duration=4,
-                      reference_files=f"{f1}\n\n{f2}\n")
-        self.assertEqual(len(self.submitted()[0]["input_references"]), 2)
+        self.run_node(prompt="refs files", model="google/veo-3.1", resolution="720p", duration=8,
+                      reference_files=f"{f1}\n\n{f2}\n", reference_images={"image_1": torch.rand((1, 4, 4, 3))})
+        refs = self.submitted()[0]["input_references"]
+        self.assertEqual(len(refs), 3)
+        with open(f1, "rb") as f:  # images first, then exact files
+            self.assertEqual(refs[1]["image_url"]["url"], "data:image/png;base64," + base64.b64encode(f.read()).decode())
         Fake.requests.clear()
-        with self.assertRaisesRegex(self.client.OpenRouterError, "At most 4"):
+        with self.assertRaisesRegex(self.client.OpenRouterError, "Too many reference images"):
             self.run_node(prompt="too many", reference_files=f"{f1}\n{f2}",
-                          reference_image=torch.rand((3, 4, 4, 3)))
+                          reference_images={"image_1": torch.rand((15, 4, 4, 3))})
         self.assertEqual(self.submitted(), [])
 
     def test_video_rejects_image_and_file_for_same_frame(self):

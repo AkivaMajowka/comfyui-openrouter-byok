@@ -50,7 +50,9 @@ If the `OPENROUTER_API_KEY` environment variable is set, it takes priority over 
 ## Tips
 
 - **Start a video on a picture:** connect it to `first_frame`.
-- **Keep the people/setting but not the opening shot:** connect it to `reference_image` instead.
+- **Keep the people/product/setting but not the opening shot:** connect images to `reference_images`
+  instead. Connect one and the next slot appears (up to 9 slots, any sizes; a batch counts as several).
+  How many references a model accepts depends on the provider.
 - **Send a generated image byte-for-byte** (needed for some provider checks): connect the image
   node's `files` output to the video node's `first_frame_file` / `reference_files`.
 - **Voice cloning:** connect a clip to the voice node's `reference_audio` (models such as HeyGen support it),
