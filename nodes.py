@@ -105,7 +105,10 @@ def reference_image_list(slots) -> list:
 
 
 def batch_to_data_urls(image, limit: int) -> list[str]:
-    return [image_to_data_url(image, i) for i in range(min(int(image.shape[0]), limit))]
+    """Several references go as high-quality JPEG (PNGs of 2K images are several MB each and make
+    slow models time out); a single image to edit stays lossless when it fits."""
+    count = min(int(image.shape[0]), limit)
+    return [image_to_data_url(image, i, jpeg=count > 1) for i in range(count)]
 
 
 def bytes_to_tensor_batch(blobs: list[bytes]) -> torch.Tensor:

@@ -508,7 +508,12 @@ class NodeTests(unittest.TestCase):
         self.run_image(reference_image=torch.rand((2, 8, 8, 3)), prompt="edit this")
         refs = self.image_posts()[0]["input_references"]
         self.assertEqual(len(refs), 2)
-        self.assertTrue(refs[0]["image_url"]["url"].startswith("data:image/png;base64,"))
+        # several references -> compact JPEG; a single image to edit stays lossless PNG
+        self.assertTrue(refs[0]["image_url"]["url"].startswith("data:image/jpeg;base64,"))
+        Fake.requests.clear()
+        self.run_image(reference_image=torch.rand((1, 8, 8, 3)), prompt="edit this")
+        ref = self.image_posts()[0]["input_references"][0]
+        self.assertTrue(ref["image_url"]["url"].startswith("data:image/png;base64,"))
 
     def test_image_url_response_is_downloaded(self):
         from PIL import Image

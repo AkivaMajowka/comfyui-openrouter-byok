@@ -440,8 +440,9 @@ def validate_image_request(body: dict, meta: dict | None) -> None:
         check_range("input_references", refs, "reference images")
 
 
-@friendly_network_errors("Generating the image")
-async def generate_images(body: dict, timeout: float = 300) -> tuple[list[tuple[bytes, str]], dict]:
+@friendly_network_errors("Generating the image",
+                         "It may still have been generated and billed: check https://openrouter.ai/activity.")
+async def generate_images(body: dict, timeout: float = 900) -> tuple[list[tuple[bytes, str]], dict]:
     """Return ([(image_bytes, media_type), ...], usage)."""
     import base64
     async with _session(timeout) as s:
