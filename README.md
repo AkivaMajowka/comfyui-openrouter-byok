@@ -16,15 +16,23 @@ when prices change. Seedance prices are estimates (OpenRouter bills it per video
 
 ## Install
 
-Copy or clone this folder into `ComfyUI/custom_nodes/` and restart ComfyUI:
+**ComfyUI-Manager:** search for **OpenRouter (my key)** in the Custom Nodes Manager and click Install,
+or use **Install via Git URL** with `https://github.com/AkivaMajowka/comfyui-openrouter-byok`.
+
+**comfy-cli:**
+
+```bash
+comfy node install comfyui-openrouter-byok
+```
+
+**Manually:** clone into `ComfyUI/custom_nodes/` and restart ComfyUI:
 
 ```bash
 cd ComfyUI/custom_nodes
-git clone git@github.com:AkivaMajowka/comfyui-openrouter-byok.git
+git clone https://github.com/AkivaMajowka/comfyui-openrouter-byok.git
 ```
 
-The repository is private, so the machine needs GitHub access to it. With ComfyUI-Manager you can instead
-use **Install via Git URL**. No extra Python packages are needed.
+No extra Python packages are needed.
 
 ## API key
 
@@ -70,3 +78,7 @@ python -m unittest discover -s custom_nodes/comfyui-openrouter-byok/tests -v
 ```
 
 The tests use a fake OpenRouter server, so they need no network and spend no credits.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

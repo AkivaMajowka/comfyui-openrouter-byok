@@ -1,12 +1,14 @@
 [project]
 name = "comfyui-openrouter-byok"
-description = "OpenRouter image and video generation nodes for ComfyUI (Seedream, Seedance, Veo, Wan, GPT Image, Nano Banana...) billed to your own OpenRouter API key."
+description = "OpenRouter image, video and voice generation nodes for ComfyUI (Seedream, Seedance, Veo, Wan, GPT Image, Nano Banana, HeyGen, ElevenLabs...) billed to your own OpenRouter API key."
 version = "0.3.0"
 requires-python = ">=3.10"
+license = { file = "LICENSE" }
 dependencies = []
 
 [project.urls]
 Repository = "https://github.com/AkivaMajowka/comfyui-openrouter-byok"
+"Bug Tracker" = "https://github.com/AkivaMajowka/comfyui-openrouter-byok/issues"
 
 [tool.comfy]
 PublisherId = ""
